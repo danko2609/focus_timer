@@ -1,0 +1,414 @@
+#!/usr/bin/env python3
+"""Focus Timer: a pomodoro timer for the Cardputer Zero.
+
+Draws straight to the Linux framebuffer and reads keys from evdev, using only
+the Python standard library.
+
+Keys
+  space / enter   start or pause
+  r               reset the current session
+  up / down       one minute more or less (f / x, or the arrow keys)
+  tab             switch between focus and break
+  esc / ` / bksp  quit
+
+Set FOCUS_TIMER_PREVIEW=frame.png to render one frame to a PNG instead
+(handy on a desktop computer without a framebuffer).
+"""
+
+import fcntl
+import glob
+import json
+import os
+import select
+import struct
+import sys
+import time
+import zlib
+
+W, H = 320, 170
+
+# Colours (r, g, b), close to the SPKG Store look.
+BG = (17, 24, 39)
+PANEL = (30, 41, 59)
+TEXT = (229, 231, 235)
+MUTED = (148, 163, 184)
+FOCUS = (250, 204, 21)
+BREAK = (52, 211, 153)
+
+# ---------------------------------------------------------------- settings
+
+DATA_DIR = os.environ.get("SPKG_DATA_DIR") or os.environ.get("HOME") or "/tmp"
+SETTINGS = os.path.join(DATA_DIR, "settings.json")
+DEFAULTS = {"focus": 25, "break": 5}
+
+
+def load_settings():
+    s = dict(DEFAULTS)
+    try:
+        with open(SETTINGS) as f:
+            for k, v in json.load(f).items():
+                if k in s and isinstance(v, int) and 1 <= v <= 99:
+                    s[k] = v
+    except (OSError, ValueError):
+        pass
+    return s
+
+
+def save_settings(s):
+    try:
+        tmp = SETTINGS + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(s, f)
+        os.replace(tmp, SETTINGS)
+    except OSError:
+        pass  # no storage.app grant, or read-only: keep going without saving
+
+
+# ---------------------------------------------------------------- drawing
+
+class Canvas:
+    """An RGB canvas kept as rows of packed framebuffer pixels."""
+
+    def __init__(self, pack, bpp):
+        self.pack = pack
+        self.bpp = bpp // 8
+        self.rows = [bytearray(W * self.bpp) for _ in range(H)]
+        self._cache = {}
+
+    def px(self, color):
+        p = self._cache.get(color)
+        if p is None:
+            p = self._cache[color] = self.pack(color)
+        return p
+
+    def rect(self, x, y, w, h, color):
+        x0, y0 = max(0, x), max(0, y)
+        x1, y1 = min(W, x + w), min(H, y + h)
+        if x1 <= x0 or y1 <= y0:
+            return
+        run = self.px(color) * (x1 - x0)
+        a, b = x0 * self.bpp, x1 * self.bpp
+        for yy in range(y0, y1):
+            self.rows[yy][a:b] = run
+
+    def fill(self, color):
+        self.rect(0, 0, W, H, color)
+
+
+# 5x7 font, one string of 7 rows per glyph ('#' = on).
+FONT = {
+    "A": ".###.#...##...#######...##...##...#", "B": "####.#...#####.#...##...##...#####.",
+    "C": ".###.#...##....#....#....#...#.###.", "D": "####.#...##...##...##...##...#####.",
+    "E": "######....####.#....#....#....#####", "F": "######....####.#....#....#....#....",
+    "G": ".###.#...##....#.####...##...#.###.", "H": "#...##...#######...##...##...##...#",
+    "I": ".###...#....#....#....#....#...###.", "K": "#...##..#.###..#.#..#..#.#...##...#",
+    "L": "#....#....#....#....#....#....#####", "M": "#...###.###.#.##...##...##...##...#",
+    "N": "#...###..##.#.##..###...##...##...#", "O": ".###.#...##...##...##...##...#.###.",
+    "P": "####.#...##...#####.#....#....#....", "R": "####.#...##...#####.#.#..#..#.#...#",
+    "S": ".#####....#.....###.....#....#####.", "T": "#####..#....#....#....#....#....#..",
+    "U": "#...##...##...##...##...##...#.###.", "W": "#...##...##...##.#.##.#.###.###...#",
+    "X": "#...##...#.#.#...#...#.#.#...##...#", "Y": "#...##...#.#.#...#....#....#....#..",
+    "0": ".###.#...##..###.#.###..##...#.###.", "1": "..#...##....#....#....#....#...###.",
+    "2": ".###.#...#....#...#...#...#...#####", "3": ".###.#...#....#..##.....##...#.###.",
+    "4": "...#...##..#.#.#..#.#####...#....#.", "5": "######....####.....#....##...#.###.",
+    "6": ".###.#....#....####.#...##...#.###.", "7": "#####....#...#...#...#....#....#...",
+    "8": ".###.#...##...#.###.#...##...#.###.", "9": ".###.#...##...#.####....#....#.###.",
+    " ": "." * 35, ":": "......#.........#.........#........",
+    "/": "....#....#...#...#...#...#....#....", "-": "...............###.................",
+    "+": ".......#....#..#####..#....#.......", "<": "...#...#...#...#.....#.....#.....#.",
+    ">": ".#.....#.....#.....#...#...#...#...", "^": "..#...#.#.#...#....................",
+    "v": "...............#...#.#...#.#...#..#",
+}
+
+
+def text(cv, x, y, s, color, scale=1):
+    for ch in s:
+        g = FONT.get(ch) or FONT.get(ch.upper(), FONT[" "])
+        for i, c in enumerate(g):
+            if c == "#":
+                cv.rect(x + (i % 5) * scale, y + (i // 5) * scale, scale, scale, color)
+        x += 6 * scale
+    return x
+
+
+def text_width(s, scale=1):
+    return len(s) * 6 * scale - scale
+
+
+# Seven-segment digits for the big clock: segments a b c d e f g.
+SEGMENTS = {
+    "0": "abcdef", "1": "bc", "2": "abged", "3": "abgcd", "4": "fgbc",
+    "5": "afgcd", "6": "afgedc", "7": "abc", "8": "abcdefg", "9": "abcdfg",
+}
+DW, DH, T = 40, 76, 9  # digit width, height, stroke
+
+
+def digit(cv, x, y, d, color):
+    h2 = DH // 2
+    seg = {
+        "a": (x, y, DW, T), "d": (x, y + DH - T, DW, T), "g": (x, y + h2 - T // 2, DW, T),
+        "f": (x, y, T, h2), "b": (x + DW - T, y, T, h2),
+        "e": (x, y + h2, T, DH - h2), "c": (x + DW - T, y + h2, T, DH - h2),
+    }
+    for s in SEGMENTS[d]:
+        cv.rect(*seg[s], color)
+
+
+def clock(cv, y, seconds, color):
+    m, s = divmod(max(0, int(seconds)), 60)
+    digits = "%02d%02d" % (min(m, 99), s)
+    gap, colon = 10, 22
+    total = 4 * DW + 2 * gap + colon + 2 * gap
+    x = (W - total) // 2
+    for i, d in enumerate(digits):
+        digit(cv, x, y, d, color)
+        x += DW + gap
+        if i == 1:
+            cv.rect(x + (colon - T) // 2 - gap // 2, y + DH // 3 - T // 2, T, T, color)
+            cv.rect(x + (colon - T) // 2 - gap // 2, y + 2 * DH // 3 - T // 2, T, T, color)
+            x += colon
+
+
+def render(cv, st):
+    accent = FOCUS if st.mode == "focus" else BREAK
+    cv.fill(BG)
+    # Header: mode tabs and the session count.
+    x = 12
+    for mode in ("focus", "break"):
+        on = st.mode == mode
+        label = mode.upper()
+        text(cv, x, 10, label, TEXT if on else MUTED, 2)
+        if on:
+            cv.rect(x, 28, text_width(label, 2), 3, accent)
+        x += text_width(label, 2) + 18
+    done = "DONE %d" % st.done
+    text(cv, W - 12 - text_width(done, 2), 10, done, MUTED, 2)
+    # Big clock.
+    clock(cv, 42, st.remaining(), accent if st.running or st.remaining() < st.length() else TEXT)
+    # Progress bar.
+    cv.rect(12, 128, W - 24, 6, PANEL)
+    frac = 1 - st.remaining() / st.length()
+    cv.rect(12, 128, int((W - 24) * frac), 6, accent)
+    # Footer hints.
+    hint = "SPACE PAUSE" if st.running else ("SPACE START" if st.remaining() >= st.length() else "SPACE RESUME")
+    text(cv, 12, 148, hint, MUTED, 1)
+    text(cv, 108, 148, "R RESET", MUTED, 1)
+    text(cv, 168, 148, "^v %d MIN" % st.settings[st.mode], MUTED, 1)
+    text(cv, 250, 148, "TAB MODE", MUTED, 1)
+
+
+# ---------------------------------------------------------------- timer
+
+class State:
+    def __init__(self, settings):
+        self.settings = settings
+        self.mode = "focus"
+        self.running = False
+        self.started = 0.0     # monotonic time the current run began
+        self.elapsed = 0.0     # seconds banked before the current run
+        self.done = 0
+        self.flash_until = 0.0
+
+    def length(self):
+        return self.settings[self.mode] * 60
+
+    def spent(self):
+        return self.elapsed + (time.monotonic() - self.started if self.running else 0)
+
+    def remaining(self):
+        return max(0.0, self.length() - self.spent())
+
+    def toggle(self):
+        if self.running:
+            self.elapsed = self.spent()
+            self.running = False
+        else:
+            self.started = time.monotonic()
+            self.running = True
+
+    def reset(self):
+        self.running = False
+        self.elapsed = 0.0
+
+    def switch(self):
+        self.mode = "break" if self.mode == "focus" else "focus"
+        self.reset()
+
+    def adjust(self, delta):
+        if self.running:
+            return
+        self.settings[self.mode] = max(1, min(99, self.settings[self.mode] + delta))
+        self.elapsed = 0.0
+        save_settings(self.settings)
+
+    def tick(self):
+        """Moves to the next session when the current one runs out."""
+        if self.running and self.remaining() <= 0:
+            if self.mode == "focus":
+                self.done += 1
+            self.switch()
+            self.flash_until = time.monotonic() + 3
+            return True
+        return False
+
+
+# ---------------------------------------------------------------- devices
+
+FBIOGET_VSCREENINFO = 0x4600
+FBIOGET_FSCREENINFO = 0x4602
+
+
+def open_framebuffer():
+    candidates = [os.environ.get(v) for v in ("LV_LINUX_FBDEV_DEVICE", "APPLAUNCH_LINUX_FBDEV_DEVICE")]
+    candidates += ["/dev/fb_lcd", "/dev/fb0"]
+    for path in candidates:
+        if not path:
+            continue
+        try:
+            fd = os.open(path, os.O_RDWR)
+        except OSError:
+            continue
+        var = fcntl.ioctl(fd, FBIOGET_VSCREENINFO, bytes(160))
+        fix = fcntl.ioctl(fd, FBIOGET_FSCREENINFO, bytes(80))
+        xres, yres = struct.unpack_from("II", var, 0)
+        bpp = struct.unpack_from("I", var, 24)[0]
+        ro, rl, _, go, gl, _, bo, bl, _ = struct.unpack_from("9I", var, 32)
+        line = struct.unpack_from("I", fix, 48)[0]
+
+        def pack(c, ro=ro, rl=rl, go=go, gl=gl, bo=bo, bl=bl, nb=bpp // 8):
+            r, g, b = c
+            v = ((r >> (8 - rl)) << ro) | ((g >> (8 - gl)) << go) | ((b >> (8 - bl)) << bo)
+            return v.to_bytes(nb, "little")
+
+        return fd, xres, yres, line, bpp, pack
+    sys.exit("focus-timer: no framebuffer found (is the display permission granted?)")
+
+
+def present(fd, cv, xres, yres, line):
+    # Centre the 320x170 canvas on panels of another size.
+    ox = max(0, (xres - W) // 2) * cv.bpp
+    oy = max(0, (yres - H) // 2)
+    width = min(W, xres) * cv.bpp
+    for y in range(min(H, yres)):
+        os.pwrite(fd, bytes(cv.rows[y][:width]), (oy + y) * line + ox)
+
+
+def open_keyboard():
+    paths = [os.environ.get("LV_LINUX_KEYBOARD_DEVICE"), os.environ.get("APPLAUNCH_LINUX_KEYBOARD_DEVICE")]
+    paths += sorted(glob.glob("/dev/input/by-path/*kbd*")) + sorted(glob.glob("/dev/input/by-path/*event*"))
+    paths += sorted(glob.glob("/dev/input/event*"))
+    fds = []
+    for p in paths:
+        if not p:
+            continue
+        try:
+            fds.append(os.open(p, os.O_RDONLY | os.O_NONBLOCK))
+        except OSError:
+            pass
+        if fds and p in paths[:2]:
+            break  # the launcher named the keyboard: use only that one
+    return fds
+
+
+EVENT = struct.Struct("llHHi")  # struct input_event on 64-bit Linux
+KEY_ESC, KEY_BACKSPACE, KEY_TAB, KEY_ENTER, KEY_SPACE = 1, 14, 15, 28, 57
+KEY_R, KEY_F, KEY_X, KEY_GRAVE, KEY_KPENTER = 19, 33, 45, 41, 96
+KEY_UP, KEY_DOWN, KEY_EQUAL, KEY_MINUS = 103, 108, 13, 12
+
+
+def read_keys(fd):
+    keys = []
+    while True:
+        try:
+            data = os.read(fd, EVENT.size * 32)
+        except BlockingIOError:
+            break
+        except OSError:
+            break
+        if not data:
+            break
+        for i in range(0, len(data) - EVENT.size + 1, EVENT.size):
+            _, _, etype, code, value = EVENT.unpack_from(data, i)
+            if etype == 1 and value in (1, 2):  # EV_KEY press or repeat
+                keys.append(code)
+    return keys
+
+
+def handle(st, code):
+    """Applies one key; returns False to quit."""
+    if code in (KEY_ESC, KEY_GRAVE, KEY_BACKSPACE):
+        return False
+    if code in (KEY_SPACE, KEY_ENTER, KEY_KPENTER):
+        st.toggle()
+    elif code == KEY_R:
+        st.reset()
+    elif code == KEY_TAB:
+        st.switch()
+    elif code in (KEY_UP, KEY_F, KEY_EQUAL):
+        st.adjust(+1)
+    elif code in (KEY_DOWN, KEY_X, KEY_MINUS):
+        st.adjust(-1)
+    return True
+
+
+# ---------------------------------------------------------------- preview
+
+def write_png(path, cv, unpack):
+    raw = b"".join(b"\0" + b"".join(unpack(row[i:i + cv.bpp]) for i in range(0, len(row), cv.bpp))
+                   for row in cv.rows)
+
+    def chunk(kind, data):
+        c = kind + data
+        return struct.pack(">I", len(data)) + c + struct.pack(">I", zlib.crc32(c) & 0xFFFFFFFF)
+
+    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0))
+    png += chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b"")
+    with open(path, "wb") as f:
+        f.write(png)
+
+
+def preview(path):
+    cv = Canvas(lambda c: bytes(c), 24)
+    st = State(load_settings())
+    if os.environ.get("FOCUS_TIMER_PREVIEW_RUNNING"):
+        st.running, st.started = True, time.monotonic() - 7 * 60 - 18
+        st.done = 2
+    render(cv, st)
+    write_png(path, cv, lambda b: b)
+
+
+# ---------------------------------------------------------------- main
+
+def main():
+    if os.environ.get("FOCUS_TIMER_PREVIEW"):
+        preview(os.environ["FOCUS_TIMER_PREVIEW"])
+        return
+    fd, xres, yres, line, bpp, pack = open_framebuffer()
+    if bpp not in (16, 24, 32):
+        sys.exit("focus-timer: unsupported framebuffer depth %d" % bpp)
+    keyboards = open_keyboard()
+    if not keyboards:
+        print("focus-timer: no keyboard found; the timer will run without input", file=sys.stderr)
+    cv = Canvas(pack, bpp)
+    st = State(load_settings())
+    last_drawn = None
+    while True:
+        st.tick()
+        frame = (st.mode, st.running, int(st.remaining()), st.done, st.settings[st.mode])
+        if frame != last_drawn:
+            render(cv, st)
+            present(fd, cv, xres, yres, line)
+            last_drawn = frame
+        # Wake for a key, or in time for the next second to tick over.
+        timeout = (st.remaining() % 1) or 1.0 if st.running else 1.0
+        ready, _, _ = select.select(keyboards, [], [], max(0.02, timeout))
+        for kfd in ready:
+            for code in read_keys(kfd):
+                if not handle(st, code):
+                    cv.fill((0, 0, 0))
+                    present(fd, cv, xres, yres, line)
+                    return
+
+
+if __name__ == "__main__":
+    main()

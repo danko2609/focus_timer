@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "spkg": {
+      "args": [
+        "mcp"
+      ],
+      "command": "spkg"
+    }
+  }
+}

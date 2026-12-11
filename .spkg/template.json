@@ -1,0 +1,9 @@
+{
+    "app_id": "com.github.danko2609.focus_timer",
+    "template": "blank",
+    "source": "builtin",
+    "repository": null,
+    "commit_sha": null,
+    "license": "MIT",
+    "generated_by": "spkg"
+}
