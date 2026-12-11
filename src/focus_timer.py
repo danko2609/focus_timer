@@ -316,6 +316,7 @@ def open_framebuffer():
         bpp = struct.unpack_from("I", var, 24)[0]
         ro, rl, _, go, gl, _, bo, bl, _ = struct.unpack_from("9I", var, 32)
         line = struct.unpack_from("I", fix, 48)[0]
+        log("framebuffer %s: %dx%d, %d bpp, line %d bytes, rgb offsets %d/%d/%d" % (path, xres, yres, bpp, line, ro, go, bo))
 
         def pack(c, ro=ro, rl=rl, go=go, gl=gl, bo=bo, bl=bl, nb=bpp // 8):
             r, g, b = c
@@ -457,5 +458,29 @@ def main():
                     return
 
 
+def log(msg):
+    """Writes to stderr and to focus-timer.log in the data folder, for debugging on the device."""
+    line = "%s focus-timer: %s" % (time.strftime("%H:%M:%S"), msg)
+    print(line, file=sys.stderr, flush=True)
+    try:
+        with open(os.path.join(DATA_DIR, "focus-timer.log"), "a") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
 if __name__ == "__main__":
-    main()
+    try:
+        log("start pid %d, python %s, env %s" % (os.getpid(), sys.version.split()[0], {
+            k: v for k, v in os.environ.items()
+            if k.startswith(("LV_", "APPLAUNCH_", "SPKG_")) or k in ("DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR")}))
+        log("devices: %s %s" % (glob.glob("/dev/fb*"), glob.glob("/dev/input/*") + glob.glob("/dev/input/by-path/*")))
+        main()
+        log("exit")
+    except SystemExit as e:
+        log("exit: %s" % e)
+        raise
+    except BaseException:
+        import traceback
+        log("crashed:\n" + traceback.format_exc())
+        sys.exit(1)
