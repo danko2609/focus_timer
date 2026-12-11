@@ -1,7 +1,7 @@
 {
     "id": "com.github.danko2609.focus_timer",
     "name": "Focus Timer",
-    "version": "0.3.0",
+    "version": "0.3.1",
     "platform": {
         "minimum": "1.0.0"
     },
