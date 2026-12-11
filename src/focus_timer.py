@@ -20,6 +20,7 @@ Set FOCUS_TIMER_PREVIEW=frame.png to render one frame to a PNG instead
 
 import fcntl
 import glob
+import mmap
 import json
 import os
 import select
@@ -298,6 +299,54 @@ def play_chime():
 
 FBIOGET_VSCREENINFO = 0x4600
 FBIOGET_FSCREENINFO = 0x4602
+FBIOPUT_VSCREENINFO = 0x4601
+FBIOPAN_DISPLAY = 0x4606
+FBIOBLANK = 0x4611
+FB_ACTIVATE_FORCE = 128
+
+
+class Framebuffer:
+    """The panel: written through mmap like LVGL's fbdev driver, then panned so
+    the kernel's DRM fbdev emulation flushes it to the screen."""
+
+    def __init__(self, fd, path, var, line, smem_len):
+        self.fd, self.path, self.var, self.line = fd, path, bytearray(var), line
+        self.map = None
+        try:
+            self.map = mmap.mmap(fd, smem_len, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+        except (OSError, ValueError) as e:
+            log("mmap failed (%s); writing with pwrite" % e)
+        self._try("unblank", FBIOBLANK, 0)
+        self.flush_mode = None
+
+    def _try(self, what, req, arg):
+        try:
+            fcntl.ioctl(self.fd, req, arg)
+            return True
+        except OSError as e:
+            log("%s failed: %s" % (what, e))
+            return False
+
+    def write(self, offset, data):
+        if self.map is not None:
+            self.map[offset:offset + len(data)] = data
+        else:
+            os.pwrite(self.fd, data, offset)
+
+    def flush(self):
+        # Pan to the first buffer, or re-apply the mode, which makes the DRM
+        # fbdev helper take the display back and push the damage.
+        if self.flush_mode in (None, "pan"):
+            if self._try("pan", FBIOPAN_DISPLAY, bytes(self.var)):
+                if self.flush_mode is None:
+                    log("flushing with FBIOPAN_DISPLAY")
+                self.flush_mode = "pan"
+                return
+        var = bytearray(self.var)
+        struct.pack_into("I", var, 84, struct.unpack_from("I", var, 84)[0] | FB_ACTIVATE_FORCE)
+        if self._try("put vscreeninfo", FBIOPUT_VSCREENINFO, bytes(var)) and self.flush_mode != "put":
+            log("flushing with FBIOPUT_VSCREENINFO")
+        self.flush_mode = "put"
 
 
 def open_framebuffer():
@@ -310,12 +359,13 @@ def open_framebuffer():
             fd = os.open(path, os.O_RDWR)
         except OSError:
             continue
-        var = fcntl.ioctl(fd, FBIOGET_VSCREENINFO, bytes(160))
+        var = bytearray(fcntl.ioctl(fd, FBIOGET_VSCREENINFO, bytes(160)))
         fix = fcntl.ioctl(fd, FBIOGET_FSCREENINFO, bytes(80))
         xres, yres = struct.unpack_from("II", var, 0)
         bpp = struct.unpack_from("I", var, 24)[0]
         ro, rl, _, go, gl, _, bo, bl, _ = struct.unpack_from("9I", var, 32)
         line = struct.unpack_from("I", fix, 48)[0]
+        smem_len = struct.unpack_from("I", fix, 24)[0]
         log("framebuffer %s: %dx%d, %d bpp, line %d bytes, rgb offsets %d/%d/%d" % (path, xres, yres, bpp, line, ro, go, bo))
 
         def pack(c, ro=ro, rl=rl, go=go, gl=gl, bo=bo, bl=bl, nb=bpp // 8):
@@ -323,7 +373,8 @@ def open_framebuffer():
             v = ((r >> (8 - rl)) << ro) | ((g >> (8 - gl)) << go) | ((b >> (8 - bl)) << bo)
             return v.to_bytes(nb, "little")
 
-        return fd, xres, yres, line, bpp, pack
+        struct.pack_into("II", var, 16, 0, 0)  # x/y offset: the first buffer
+        return Framebuffer(fd, path, var, line, smem_len), xres, yres, line, bpp, pack
     sys.exit("focus-timer: no framebuffer found (is the display permission granted?)")
 
 
@@ -333,7 +384,8 @@ def present(fd, cv, xres, yres, line):
     oy = max(0, (yres - H) // 2)
     width = min(W, xres) * cv.bpp
     for y in range(min(H, yres)):
-        os.pwrite(fd, bytes(cv.rows[y][:width]), (oy + y) * line + ox)
+        fd.write((oy + y) * line + ox, bytes(cv.rows[y][:width]))
+    fd.flush()
 
 
 def open_keyboard():
