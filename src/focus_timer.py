@@ -11,8 +11,9 @@ Keys
   tab             switch between focus and break
   esc / ` / bksp  quit
 
-When a session runs out the timer plays a chime (through aplay, pw-play or
-paplay, if the device has one) and flashes the screen for three seconds.
+When a session runs out the timer shows a "done" alert and plays a bell
+chime (through pw-play, paplay or aplay) up to three times until a key is
+pressed. Space on the alert starts the next session.
 
 Set FOCUS_TIMER_PREVIEW=frame.png to render one frame to a PNG instead
 (handy on a desktop computer without a framebuffer).
@@ -113,6 +114,7 @@ FONT = {
     "P": "####.#...##...#####.#....#....#....", "R": "####.#...##...#####.#.#..#..#.#...#",
     "S": ".#####....#.....###.....#....#####.", "T": "#####..#....#....#....#....#....#..",
     "U": "#...##...##...##...##...##...#.###.", "W": "#...##...##...##.#.##.#.###.###...#",
+    "V": "#...##...##...##...##...#.#.#...#..",
     "X": "#...##...#.#.#...#...#.#.#...##...#", "Y": "#...##...#.#.#...#....#....#....#..",
     "0": ".###.#...##..###.#.###..##...#.###.", "1": "..#...##....#....#....#....#...###.",
     "2": ".###.#...#....#...#...#...#...#####", "3": ".###.#...#....#..##.....##...#.###.",
@@ -175,10 +177,35 @@ def clock(cv, y, seconds, color):
             x += colon
 
 
+def centered(cv, y, s, color, scale):
+    text(cv, (W - text_width(s, scale)) // 2, y, s, color, scale)
+
+
+def render_alert(cv, st):
+    """Full-screen card shown when a session runs out, until a key is pressed."""
+    finished = st.alert
+    accent = FOCUS if finished == "focus" else BREAK
+    pulse = int(time.monotonic() * 2) % 2
+    cv.fill(BG)
+    cv.rect(10, 10, W - 20, H - 20, accent if pulse else PANEL)
+    cv.rect(14, 14, W - 28, H - 28, BG)
+    title = "FOCUS DONE" if finished == "focus" else "BREAK OVER"
+    centered(cv, 34, title, accent, 4)
+    sub = "TIME FOR A BREAK" if finished == "focus" else "BACK TO FOCUS"
+    centered(cv, 82, sub, TEXT, 2)
+    if finished == "focus":
+        centered(cv, 106, "SESSIONS DONE: %d" % st.done, MUTED, 1)
+    nxt = st.settings[st.mode]
+    centered(cv, 134, "SPACE START %d MIN %s" % (nxt, st.mode.upper()), MUTED, 1)
+    centered(cv, 146, "ANY OTHER KEY DISMISS", MUTED, 1)
+
+
 def render(cv, st):
+    if st.alert:
+        render_alert(cv, st)
+        return
     accent = FOCUS if st.mode == "focus" else BREAK
-    flashing = time.monotonic() < st.flash_until
-    cv.fill(PANEL if flashing and int(time.monotonic() * 4) % 2 else BG)
+    cv.fill(BG)
     # Header: mode tabs and the session count.
     x = 12
     for mode in ("focus", "break"):
@@ -214,7 +241,9 @@ class State:
         self.started = 0.0     # monotonic time the current run began
         self.elapsed = 0.0     # seconds banked before the current run
         self.done = 0
-        self.flash_until = 0.0
+        self.alert = None      # the mode that just ran out, while its alert shows
+        self.alert_since = 0.0
+        self.chimes = 0
 
     def length(self):
         return self.settings[self.mode] * 60
@@ -253,27 +282,42 @@ class State:
         if self.running and self.remaining() <= 0:
             if self.mode == "focus":
                 self.done += 1
+            self.alert = self.mode
+            self.alert_since = time.monotonic()
+            self.chimes = 0
             self.switch()
-            self.flash_until = time.monotonic() + 3
+        return False
+
+    def chime_due(self):
+        """The chime plays when the alert opens and twice more, 8 s apart, until dismissed."""
+        if self.alert and self.chimes < 3 and time.monotonic() >= self.alert_since + 8 * self.chimes:
+            self.chimes += 1
             return True
         return False
 
 
 # ---------------------------------------------------------------- sound
 
-def chime_wav():
-    """Three short rising beeps as a 16-bit mono WAV."""
+def chime_wav(rate=22050):
+    """A soft bell arpeggio (C E G C) as a 16-bit mono WAV."""
     import math
-    rate, out = 22050, bytearray()
-    for freq in (660, 880, 1320):
-        n = int(rate * 0.18)
-        for i in range(n):
-            env = min(1.0, i / 200, (n - i) / 400)  # soft edges, no clicks
-            out += struct.pack("<h", int(12000 * env * math.sin(2 * math.pi * freq * i / rate)))
-        out += bytes(int(rate * 0.07) * 2)
+    notes = [(0.00, 1046.5), (0.16, 1318.5), (0.32, 1568.0), (0.48, 2093.0)]
+    total = int(rate * 2.2)
+    buf = [0.0] * total
+    for start, f in notes:
+        s0 = int(start * rate)
+        for mult, amp, decay in ((1, 1.0, 2.2), (2.0, 0.35, 3.5), (3.0, 0.12, 5.0)):
+            w = 2 * math.pi * f * mult / rate
+            for i in range(total - s0):
+                a = amp * math.exp(-decay * i / rate) * min(1.0, i / 60)
+                if a < 0.002:
+                    break
+                buf[s0 + i] += a * math.sin(w * i)
+    peak = max(abs(x) for x in buf) or 1
+    out = struct.pack("<%dh" % total, *(int(x / peak * 14000) for x in buf))
     head = b"RIFF" + struct.pack("<I", 36 + len(out)) + b"WAVEfmt "
     head += struct.pack("<IHHIIHH", 16, 1, 1, rate, rate * 2, 2, 16) + b"data" + struct.pack("<I", len(out))
-    return head + bytes(out)
+    return head + out
 
 
 def play_chime():
@@ -283,15 +327,24 @@ def play_chime():
         if not os.path.exists(path):
             with open(path, "wb") as f:
                 f.write(chime_wav())
-        for player in (["aplay", "-q"], ["pw-play"], ["paplay"]):
+        # PipeWire owns the sound card on the Cardputer Zero, so plain aplay fails with "busy".
+        for player in (["pw-play"], ["paplay"], ["aplay", "-q"]):
             exe = shutil.which(player[0])
             if exe:
-                subprocess.Popen([exe] + player[1:] + [path], stdin=subprocess.DEVNULL,
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                proc = subprocess.Popen([exe] + player[1:] + [path], stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                try:
+                    _, err = proc.communicate(timeout=0.3)
+                    if proc.returncode:
+                        log("%s failed (%d): %s" % (player[0], proc.returncode, err.decode(errors="replace").strip()))
+                        continue
+                except subprocess.TimeoutExpired:
+                    pass  # still playing: good
+                log("chime via %s" % player[0])
                 return True
     except OSError:
         pass
-    print("focus-timer: no audio player found (aplay, pw-play or paplay)", file=sys.stderr)
+    log("no working audio player (pw-play, paplay or aplay)")
     return False
 
 
@@ -431,6 +484,11 @@ def read_keys(fd):
 
 def handle(st, code):
     """Applies one key; returns False to quit."""
+    if st.alert:
+        st.alert = None
+        if code in (KEY_SPACE, KEY_ENTER, KEY_KPENTER):
+            st.toggle()  # start the next session straight away
+        return True
     if code in (KEY_ESC, KEY_GRAVE, KEY_BACKSPACE):
         return False
     if code in (KEY_SPACE, KEY_ENTER, KEY_KPENTER):
@@ -468,6 +526,8 @@ def preview(path):
     if os.environ.get("FOCUS_TIMER_PREVIEW_RUNNING"):
         st.running, st.started = True, time.monotonic() - 7 * 60 - 18
         st.done = 2
+    if os.environ.get("FOCUS_TIMER_PREVIEW_ALERT"):
+        st.done, st.alert, st.mode = 3, "focus", "break"
     render(cv, st)
     write_png(path, cv, lambda b: b)
 
@@ -488,18 +548,18 @@ def main():
     st = State(load_settings())
     last_drawn = None
     while True:
-        if st.tick():
+        st.tick()
+        if st.chime_due():
             play_chime()
-        flashing = time.monotonic() < st.flash_until
         frame = (st.mode, st.running, int(st.remaining()), st.done, st.settings[st.mode],
-                 flashing and int(time.monotonic() * 4) % 2)
+                 st.alert, st.alert and int(time.monotonic() * 2) % 2)
         if frame != last_drawn:
             render(cv, st)
             present(fd, cv, xres, yres, line)
             last_drawn = frame
         # Wake for a key, or in time for the next second to tick over.
         timeout = (st.remaining() % 1) or 1.0 if st.running else 1.0
-        if flashing:
+        if st.alert:
             timeout = min(timeout, 0.25)
         ready, _, _ = select.select(keyboards, [], [], max(0.02, timeout))
         for kfd in ready:
