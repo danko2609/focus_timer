@@ -11,6 +11,9 @@ Keys
   tab             switch between focus and break
   esc / ` / bksp  quit
 
+When a session runs out the timer plays a chime (through aplay, pw-play or
+paplay, if the device has one) and flashes the screen for three seconds.
+
 Set FOCUS_TIMER_PREVIEW=frame.png to render one frame to a PNG instead
 (handy on a desktop computer without a framebuffer).
 """
@@ -20,7 +23,9 @@ import glob
 import json
 import os
 import select
+import shutil
 import struct
+import subprocess
 import sys
 import time
 import zlib
@@ -171,7 +176,8 @@ def clock(cv, y, seconds, color):
 
 def render(cv, st):
     accent = FOCUS if st.mode == "focus" else BREAK
-    cv.fill(BG)
+    flashing = time.monotonic() < st.flash_until
+    cv.fill(PANEL if flashing and int(time.monotonic() * 4) % 2 else BG)
     # Header: mode tabs and the session count.
     x = 12
     for mode in ("focus", "break"):
@@ -250,6 +256,42 @@ class State:
             self.flash_until = time.monotonic() + 3
             return True
         return False
+
+
+# ---------------------------------------------------------------- sound
+
+def chime_wav():
+    """Three short rising beeps as a 16-bit mono WAV."""
+    import math
+    rate, out = 22050, bytearray()
+    for freq in (660, 880, 1320):
+        n = int(rate * 0.18)
+        for i in range(n):
+            env = min(1.0, i / 200, (n - i) / 400)  # soft edges, no clicks
+            out += struct.pack("<h", int(12000 * env * math.sin(2 * math.pi * freq * i / rate)))
+        out += bytes(int(rate * 0.07) * 2)
+    head = b"RIFF" + struct.pack("<I", 36 + len(out)) + b"WAVEfmt "
+    head += struct.pack("<IHHIIHH", 16, 1, 1, rate, rate * 2, 2, 16) + b"data" + struct.pack("<I", len(out))
+    return head + bytes(out)
+
+
+def play_chime():
+    """Plays the chime with whatever player the device has; never blocks or fails."""
+    path = "/tmp/focus-timer-chime.wav"
+    try:
+        if not os.path.exists(path):
+            with open(path, "wb") as f:
+                f.write(chime_wav())
+        for player in (["aplay", "-q"], ["pw-play"], ["paplay"]):
+            exe = shutil.which(player[0])
+            if exe:
+                subprocess.Popen([exe] + player[1:] + [path], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return True
+    except OSError:
+        pass
+    print("focus-timer: no audio player found (aplay, pw-play or paplay)", file=sys.stderr)
+    return False
 
 
 # ---------------------------------------------------------------- devices
@@ -393,14 +435,19 @@ def main():
     st = State(load_settings())
     last_drawn = None
     while True:
-        st.tick()
-        frame = (st.mode, st.running, int(st.remaining()), st.done, st.settings[st.mode])
+        if st.tick():
+            play_chime()
+        flashing = time.monotonic() < st.flash_until
+        frame = (st.mode, st.running, int(st.remaining()), st.done, st.settings[st.mode],
+                 flashing and int(time.monotonic() * 4) % 2)
         if frame != last_drawn:
             render(cv, st)
             present(fd, cv, xres, yres, line)
             last_drawn = frame
         # Wake for a key, or in time for the next second to tick over.
         timeout = (st.remaining() % 1) or 1.0 if st.running else 1.0
+        if flashing:
+            timeout = min(timeout, 0.25)
         ready, _, _ = select.select(keyboards, [], [], max(0.02, timeout))
         for kfd in ready:
             for code in read_keys(kfd):
