@@ -193,7 +193,7 @@ def render(cv, st):
     hint = "SPACE PAUSE" if st.running else ("SPACE START" if st.remaining() >= st.length() else "SPACE RESUME")
     text(cv, 12, 148, hint, MUTED, 1)
     text(cv, 108, 148, "R RESET", MUTED, 1)
-    text(cv, 168, 148, "^v %d MIN" % st.settings[st.mode], MUTED, 1)
+    text(cv, 168, 148, "+/- %d MIN" % st.settings[st.mode], MUTED, 1)
     text(cv, 250, 148, "TAB MODE", MUTED, 1)
 
 
