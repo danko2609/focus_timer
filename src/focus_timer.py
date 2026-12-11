@@ -11,9 +11,10 @@ Keys
   tab             switch between focus and break
   esc / ` / bksp  quit
 
-When a session runs out the timer shows a "done" alert and plays a bell
-chime (through pw-play, paplay or aplay) up to three times until a key is
-pressed. Space on the alert starts the next session.
+When a session runs out the timer shows a "done" alert and plays a two-tone
+alarm (through pw-play, paplay or aplay) up to three times until a key is
+pressed. Space on the alert starts the next session. While the timer runs or
+the alert shows, the app asks gh0st to keep the screen on.
 
 Set FOCUS_TIMER_PREVIEW=frame.png to render one frame to a PNG instead
 (handy on a desktop computer without a framebuffer).
@@ -26,6 +27,7 @@ import json
 import os
 import select
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -298,31 +300,31 @@ class State:
 
 # ---------------------------------------------------------------- sound
 
-def chime_wav(rate=22050):
-    """A soft bell arpeggio (C E G C) as a 16-bit mono WAV."""
+def chime_wav(rate=48000):
+    """Two-tone alarm (880 / 1175 Hz), three times: steady, loud notes with soft
+    edges. The Cardputer Zero's small speaker loses soft, fading bell sounds."""
     import math
-    notes = [(0.00, 1046.5), (0.16, 1318.5), (0.32, 1568.0), (0.48, 2093.0)]
-    total = int(rate * 2.2)
-    buf = [0.0] * total
-    for start, f in notes:
-        s0 = int(start * rate)
-        for mult, amp, decay in ((1, 1.0, 2.2), (2.0, 0.35, 3.5), (3.0, 0.12, 5.0)):
-            w = 2 * math.pi * f * mult / rate
-            for i in range(total - s0):
-                a = amp * math.exp(-decay * i / rate) * min(1.0, i / 60)
-                if a < 0.002:
-                    break
-                buf[s0 + i] += a * math.sin(w * i)
-    peak = max(abs(x) for x in buf) or 1
-    out = struct.pack("<%dh" % total, *(int(x / peak * 14000) for x in buf))
-    head = b"RIFF" + struct.pack("<I", 36 + len(out)) + b"WAVEfmt "
-    head += struct.pack("<IHHIIHH", 16, 1, 1, rate, rate * 2, 2, 16) + b"data" + struct.pack("<I", len(out))
-    return head + out
+    pcm = bytearray()
+    def note(f, dur):
+        n = int(rate * dur); ramp = int(rate * 0.012)
+        for i in range(n):
+            env = min(1.0, i / ramp, (n - i) / ramp)
+            v = math.sin(2 * math.pi * f * i / rate) + 0.25 * math.sin(6 * math.pi * f * i / rate)
+            s = int(26000 * env * v / 1.25)
+            pcm.extend(struct.pack("<hh", s, s))
+    def rest(dur):
+        pcm.extend(bytes(int(rate * dur) * 4))
+    rest(0.15)
+    for _ in range(3):
+        note(880, 0.18); rest(0.04); note(1175, 0.30); rest(0.30)
+    head = b"RIFF" + struct.pack("<I", 36 + len(pcm)) + b"WAVEfmt "
+    head += struct.pack("<IHHIIHH", 16, 1, 2, rate, rate * 4, 4, 16) + b"data" + struct.pack("<I", len(pcm))
+    return head + bytes(pcm)
 
 
 def play_chime():
     """Plays the chime with whatever player the device has; never blocks or fails."""
-    path = "/tmp/focus-timer-chime.wav"
+    path = "/tmp/focus-timer-alarm-v3.wav"
     try:
         if not os.path.exists(path):
             with open(path, "wb") as f:
@@ -346,6 +348,126 @@ def play_chime():
         pass
     log("no working audio player (pw-play, paplay or aplay)")
     return False
+
+
+# ---------------------------------------------------------------- keep awake
+
+class Bus:
+    """Tiny D-Bus client (session bus, EXTERNAL auth) for a few method calls."""
+    def __init__(self):
+        addr = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "")
+        path = addr.split("path=", 1)[1].split(",")[0] if "path=" in addr else \
+            os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/run/user/%d" % os.getuid()), "bus")
+        self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.s.settimeout(2)
+        self.s.connect(path)
+        self.s.sendall(b"\0AUTH EXTERNAL " + str(os.getuid()).encode().hex().encode() + b"\r\n")
+        if not self._line().startswith(b"OK"):
+            raise OSError("dbus auth failed")
+        self.s.sendall(b"BEGIN\r\n")
+        self.serial = 0
+        self.buf = b""
+        self.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello")
+
+    def _line(self):
+        d = b""
+        while not d.endswith(b"\r\n"):
+            d += self.s.recv(1)
+        return d
+
+    @staticmethod
+    def _pad(b, n):
+        return b + b"\0" * (-len(b) % n)
+
+    def _marshal(self, sig, args):
+        body = b""
+        for t, v in zip(sig, args):
+            if t == "s":
+                e = v.encode()
+                body = self._pad(body, 4) + struct.pack("<I", len(e)) + e + b"\0"
+            elif t == "u" or t == "i":
+                body = self._pad(body, 4) + struct.pack("<I" if t == "u" else "<i", v)
+            elif t == "b":
+                body = self._pad(body, 4) + struct.pack("<I", 1 if v else 0)
+            else:
+                raise ValueError(t)
+        return body
+
+    def call(self, dest, path, iface, member, sig="", args=(), body_raw=None):
+        self.serial += 1
+        body = body_raw if body_raw is not None else self._marshal(sig, args)
+        fields = b""
+        def field(code, tsig, val):
+            nonlocal fields
+            fields = self._pad(fields, 8) + bytes([code, 1]) + tsig.encode() + b"\0"
+            if tsig in ("o", "s"):
+                e = val.encode(); fields = self._pad(fields, 4) + struct.pack("<I", len(e)) + e + b"\0"
+            elif tsig == "g":
+                e = val.encode(); fields += bytes([len(e)]) + e + b"\0"
+        field(1, "o", path); field(2, "s", iface); field(3, "s", member); field(6, "s", dest)
+        if sig:
+            field(8, "g", sig)
+        head = b"l\x01\0\x01" + struct.pack("<III", len(body), self.serial, len(fields)) + fields
+        self.s.sendall(self._pad(head, 8) + body)
+        return self._reply(self.serial)
+
+    def _reply(self, serial):
+        while True:
+            while len(self.buf) < 16:
+                self.buf += self.s.recv(4096)
+            blen, _, flen = struct.unpack_from("<III", self.buf, 4)
+            total = 16 + flen + (-(16 + flen) % 8) + blen
+            while len(self.buf) < total:
+                self.buf += self.s.recv(4096)
+            msg, self.buf = self.buf[:total], self.buf[total:]
+            mtype = msg[1]
+            # find reply serial (field 5)
+            fields = msg[16:16 + flen]; i = 0; rs = None
+            while i < len(fields):
+                i += -i % 8
+                code = fields[i]; slen = fields[i + 1]; tsig = fields[i + 2:i + 2 + slen].decode(); i += 3 + slen
+                if tsig in ("o", "s"):
+                    i += -i % 4; n = struct.unpack_from("<I", fields, i)[0]; i += 4 + n + 1
+                elif tsig == "g":
+                    n = fields[i]; i += 1 + n + 1
+                elif tsig == "u":
+                    i += -i % 4; v = struct.unpack_from("<I", fields, i)[0]; i += 4
+                    if code == 5: rs = v
+            if rs == serial:
+                body = msg[16 + flen + (-(16 + flen) % 8):]
+                if mtype == 3:
+                    raise OSError("dbus error: %r" % body[4:].split(b"\0")[0])
+                return body
+
+
+class KeepAwake:
+    """Holds gh0st's screen-saver inhibitor (org.freedesktop.ScreenSaver) while
+    the timer runs or its alert shows, so the screen stays on for the alert."""
+
+    def __init__(self):
+        self.bus = None
+        self.cookie = None
+        self.retry_at = 0.0
+
+    def set(self, on):
+        if on == (self.cookie is not None) or time.monotonic() < self.retry_at:
+            return
+        try:
+            if self.bus is None:
+                self.bus = Bus()
+            ss = ("org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver", "org.freedesktop.ScreenSaver")
+            if on:
+                r = self.bus.call(*ss, "Inhibit", "ss", ("Focus Timer", "timer running"))
+                self.cookie = struct.unpack_from("<I", r)[0]
+                log("screen kept on (cookie %d)" % self.cookie)
+            else:
+                self.bus.call(*ss, "UnInhibit", "u", (self.cookie,))
+                self.cookie = None
+                log("screen may sleep again")
+        except (OSError, ValueError, struct.error) as e:
+            log("keep-awake failed: %s" % e)
+            self.bus, self.cookie = None, None
+            self.retry_at = time.monotonic() + 30
 
 
 # ---------------------------------------------------------------- devices
@@ -546,9 +668,11 @@ def main():
         print("focus-timer: no keyboard found; the timer will run without input", file=sys.stderr)
     cv = Canvas(pack, bpp)
     st = State(load_settings())
+    awake = KeepAwake()
     last_drawn = None
     while True:
         st.tick()
+        awake.set(bool(st.running or st.alert))
         if st.chime_due():
             play_chime()
         frame = (st.mode, st.running, int(st.remaining()), st.done, st.settings[st.mode],

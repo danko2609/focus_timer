@@ -10,7 +10,7 @@ A pomodoro timer for the Cardputer Zero, packaged with SPKG.
 | tab | switch between focus and break |
 | esc / ` / backspace | quit |
 
-When a session ends the timer shows a "done" alert and plays a bell chime (up to three times) until you press a key; space on the alert starts the next session. Lengths are saved to
+When a session ends the timer shows a "done" alert and plays a two-tone alarm (up to three times) until you press a key; space on the alert starts the next session. Lengths are saved to
 `$SPKG_DATA_DIR/settings.json` (that is why the app asks for `storage.app`).
 
 The app is one Python 3 file, `src/focus_timer.py`, using only the standard library. It draws to the framebuffer
